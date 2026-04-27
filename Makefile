@@ -1,6 +1,6 @@
 KERNEL_DIR ?= /lib/modules/$(shell uname -r)/build
 
-MODULE_NAME := kernel_fifo
+MODULE_NAME := kernel_alloc
 
 
 SRC_DIR := src

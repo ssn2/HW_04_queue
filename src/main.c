@@ -1,5 +1,5 @@
 /*
- * Загрузка модуля kernel_fifo: инициализация kfifo и параметров sysfs.
+ * kernel_alloc — модуль ядра: bitmap-аллокатор и module_param_cb (params.c)
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
@@ -7,35 +7,31 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 
-#include "fifo_ops.h"
+#include "allocator.h"
 
-static int fifo_capacity = 100;
-module_param(fifo_capacity, int, 0444);
-MODULE_PARM_DESC(fifo_capacity, "FIFO size in elements (default 100)");
-
-static int __init kernel_fifo_init(void)
+static int __init kernel_alloc_init(void)
 {
-	int r;
-
-	r = fifo_init(fifo_capacity);
-	if (r == FIFO_NOMEM)
+	if (allocator_init() != 0) {
+		pr_err("allocator_init failed\n");
 		return -ENOMEM;
-	if (r != FIFO_OK)
-		return -EINVAL;
+	}
 
-	pr_info("loaded (capacity %d)\n", fifo_capacity);
+	pr_info("loaded (pool %u MiB, block %u bytes, %u blocks)\n",
+		(unsigned int)(ALLOCATOR_TOTAL_MEMORY / (1024U * 1024U)),
+		(unsigned int)ALLOCATOR_BLOCK_SIZE,
+		(unsigned int)ALLOCATOR_TOTAL_BLOCKS);
 	return 0;
 }
 
-static void __exit kernel_fifo_exit(void)
+static void __exit kernel_alloc_exit(void)
 {
-	fifo_cleanup();
+	allocator_cleanup();
 	pr_info("unloaded\n");
 }
 
-module_init(kernel_fifo_init);
-module_exit(kernel_fifo_exit);
+module_init(kernel_alloc_init);
+module_exit(kernel_alloc_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Smolovoy Sergey");
-MODULE_DESCRIPTION("FIFO queue via kfifo and module_param_cb");
+MODULE_DESCRIPTION("Bitmap memory allocator via module_param_cb");
