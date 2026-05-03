@@ -1,5 +1,10 @@
 /*
- * params.c — module_param_cb: alloc, free, stats, bitmap_info
+ * Интерфейс module_param_cb (задание, п. 4).
+ *
+ * Параметры модуля в sysfs позволяют из пользовательского пространства
+ * выделять память (alloc), освобождать по числовому адресу (free), читать
+ * статистику (stats) и превью bitmap (bitmap_info). Все колбэки должны
+ * проверять вход: неверная строка числа, ноль байт на alloc и т.д.
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
@@ -12,6 +17,11 @@
 
 #include "allocator.h"
 
+/*
+ * param_set_alloc — запись в параметр alloc.
+ * Пользователь передаёт размер в байтах (например echo 8192 > .../alloc).
+ * Ноль байт отклоняем; при успехе адрес нового блока виден в журнале ядра (dmesg).
+ */
 static int param_set_alloc(const char *val, const struct kernel_param *kp)
 {
 	unsigned long bytes;
@@ -43,6 +53,11 @@ module_param_cb(alloc, &param_ops_alloc, NULL, 0200);
 MODULE_PARM_DESC(alloc,
 		 "Allocate bytes (e.g. echo 8192 > .../alloc); address in dmesg");
 
+/*
+ * param_set_free — запись в параметр free.
+ * Адрес передаётся как число (десятичное или 0x...), приводится к указателю.
+ * Коды allocator_free мапятся на errno для sysfs.
+ */
 static int param_set_free(const char *val, const struct kernel_param *kp)
 {
 	unsigned long addr;
@@ -78,6 +93,10 @@ module_param_cb(free, &param_ops_free, NULL, 0200);
 MODULE_PARM_DESC(free,
 		 "Free by address (e.g. echo 0xffff888012340000 > .../free)");
 
+/*
+ * param_get_stats — чтение параметра stats.
+ * Возвращаем одну строку: объёмы в KiB и процент фрагментации, как в примере задания.
+ */
 static int param_get_stats(char *buf, const struct kernel_param *kp)
 {
 	struct stats_info s;
@@ -99,6 +118,10 @@ static const struct kernel_param_ops param_ops_stats = {
 module_param_cb(stats, &param_ops_stats, NULL, 0444);
 MODULE_PARM_DESC(stats, "Allocator statistics (read-only)");
 
+/*
+ * param_get_bitmap_info — чтение параметра bitmap_info.
+ * Текст формирует allocator_format_bitmap_info() в allocator.c.
+ */
 static int param_get_bitmap_info(char *buf, const struct kernel_param *kp)
 {
 	(void)kp;

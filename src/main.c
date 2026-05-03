@@ -1,5 +1,9 @@
 /*
- * kernel_alloc — модуль ядра: bitmap-аллокатор и module_param_cb (params.c)
+ * Точка входа модуля kernel_alloc (задание, структура проекта).
+ *
+ * При загрузке модуля один раз вызывается allocator_init(): выделяются bitmap
+ * и пул. При выгрузке — allocator_cleanup(): память возвращается ядру.
+ * Взаимодействие с пользователем через module_param_cb реализовано в params.c.
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
@@ -9,6 +13,7 @@
 
 #include "allocator.h"
 
+/* kernel_alloc_init — загрузка модуля: инициализация аллокатора. */
 static int __init kernel_alloc_init(void)
 {
 	if (allocator_init() != 0) {
@@ -23,6 +28,7 @@ static int __init kernel_alloc_init(void)
 	return 0;
 }
 
+/* kernel_alloc_exit — выгрузка модуля: освобождение ресурсов аллокатора. */
 static void __exit kernel_alloc_exit(void)
 {
 	allocator_cleanup();

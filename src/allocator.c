@@ -1,5 +1,16 @@
 /*
- * allocator.c — пул 10 MiB, блоки по 4 KiB, first-fit, spinlock
+ * Реализация аллокатора (задание).
+ *
+ * Идея простыми словами: есть большой кусок памяти (пул) и «карта занятости»
+ * — bitmap, где каждый бит соответствует одному блоку по 4 KiB.
+ * Нужно выделить запрошенное число байт — округляем вверх до целых блоков,
+ * ищем первую длинную цепочку свободных битов (first-fit), помечаем их
+ * занятыми и возвращаем адрес внутри пула.
+ *
+ * При освобождении по указателю нужно знать, сколько блоков было выдано.
+ * Под спинлоком нельзя вызывать kmalloc (планировщик может уснуть), поэтому
+ * таблица активных выделений — статический массив: в каждой строке лежит
+ * struct allocation_info из задания плюс адрес и флаг «запись используется».
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
@@ -13,17 +24,29 @@
 #include "allocator.h"
 #include "bitmap.h"
 
+/* Единственный экземпляр аллокатора на весь модуль. */
 static struct memory_allocator g_alloc;
 
-struct alloc_track {
-	void *ptr;
-	size_t start_block;
-	size_t num_blocks;
+/*
+ * Одна строка таблицы учёта выделений (внутренняя деталь реализации).
+ * Внутри лежит struct allocation_info из задания: start_block и num_blocks.
+ * Дополнительно храним выданный указатель и флаг «слот занят», чтобы по ptr
+ * найти дескриптор при free (в формулировке задания указатель в дескрипторе не перечислён).
+ */
+typedef struct {
 	bool in_use;
-};
+	void *ptr;
+	struct allocation_info info;
+} allocation_table_row_t;
 
-static struct alloc_track g_track[ALLOCATOR_TOTAL_BLOCKS];
+/*
+ * Максимум столько же одновременных записей, сколько блоков в пуле:
+ * в худшем случае каждое выделение ровно в один блок — не больше 2560 строк.
+ * Память под массив не kmalloc: линкер отводит BSS при сборке модуля.
+ */
+static allocation_table_row_t g_track[ALLOCATOR_TOTAL_BLOCKS];
 
+/* Занять свободную строку таблицы: записать ptr и дескриптор info. */
 static int track_add_locked(void *ptr, size_t start_block, size_t num_blocks)
 {
 	size_t i;
@@ -31,8 +54,8 @@ static int track_add_locked(void *ptr, size_t start_block, size_t num_blocks)
 	for (i = 0; i < ALLOCATOR_TOTAL_BLOCKS; i++) {
 		if (!g_track[i].in_use) {
 			g_track[i].ptr = ptr;
-			g_track[i].start_block = start_block;
-			g_track[i].num_blocks = num_blocks;
+			g_track[i].info.start_block = start_block;
+			g_track[i].info.num_blocks = num_blocks;
 			g_track[i].in_use = true;
 			return 0;
 		}
@@ -40,7 +63,8 @@ static int track_add_locked(void *ptr, size_t start_block, size_t num_blocks)
 	return -1;
 }
 
-static struct alloc_track *track_find_locked(void *ptr)
+/* Найти строку по точному значению указателя (тот же адрес, что выдали ранее). */
+static allocation_table_row_t *track_find_locked(void *ptr)
 {
 	size_t i;
 
@@ -54,12 +78,22 @@ static struct alloc_track *track_find_locked(void *ptr)
 	return NULL;
 }
 
-static void track_remove_locked(struct alloc_track *t)
+/* Освободить строку таблицы после снятия битов в bitmap. */
+static void track_remove_locked(allocation_table_row_t *row)
 {
-	t->in_use = false;
-	t->ptr = NULL;
+	row->in_use = false;
+	row->ptr = NULL;
+	row->info.start_block = 0;
+	row->info.num_blocks = 0;
 }
 
+/*
+ * allocator_init — Инициализация аллокатора и выделение памяти.
+ *
+ * Запрашиваем у ядра два буфера: маленький под bitmap и большой под пул.
+ * Если второй запрос не удался, откатываем первый. Таблица g_track обнуляется
+ * здесь же, чтобы не остаться с мусором при повторной загрузке модуля.
+ */
 int allocator_init(void)
 {
 	unsigned long flags;
@@ -82,6 +116,7 @@ int allocator_init(void)
 		return -1;
 	}
 
+	/* Все блоки свободны: нулевой bitmap (kzalloc уже дал нули, повтор безопасен). */
 	spin_lock_irqsave(&g_alloc.lock, flags);
 	memset(g_alloc.bitmap, 0, ALLOCATOR_BITMAP_BYTES);
 	spin_unlock_irqrestore(&g_alloc.lock, flags);
@@ -89,6 +124,14 @@ int allocator_init(void)
 	return 0;
 }
 
+/*
+ * allocator_alloc — Выделить блок памяти заданного размера.
+ *
+ * Ноль байт и слишком большой запрос сразу отклоняем.
+ * Остальное переводим в число блоков, ищем first-fit, помечаем биты,
+ * считаем адрес в пуле и регистрируем выделение в таблице.
+ * Если таблица внезапно заполнена (крайне редко), откатываем биты в bitmap.
+ */
 void *allocator_alloc(size_t bytes)
 {
 	unsigned long flags;
@@ -124,10 +167,17 @@ void *allocator_alloc(size_t bytes)
 	return ptr;
 }
 
+/*
+ * allocator_free — Освободить блок памяти.
+ *
+ * Нулевой указатель — неверный параметр. Ищем запись в таблице: если её нет,
+ * либо указатель чужой, либо повторное освобождение (в таблице уже нет строки).
+ * Иначе снимаем подряд идущие биты в bitmap согласно allocation_info.
+ */
 int allocator_free(void *ptr)
 {
 	unsigned long flags;
-	struct alloc_track *t;
+	allocation_table_row_t *row;
 	size_t start;
 	size_t n;
 
@@ -136,14 +186,14 @@ int allocator_free(void *ptr)
 
 	spin_lock_irqsave(&g_alloc.lock, flags);
 
-	t = track_find_locked(ptr);
-	if (!t) {
+	row = track_find_locked(ptr);
+	if (!row) {
 		spin_unlock_irqrestore(&g_alloc.lock, flags);
 		return ALLOC_NOT_FOUND;
 	}
 
-	start = t->start_block;
-	n = t->num_blocks;
+	start = row->info.start_block;
+	n = row->info.num_blocks;
 
 	if (start + n > g_alloc.total_blocks) {
 		spin_unlock_irqrestore(&g_alloc.lock, flags);
@@ -151,12 +201,20 @@ int allocator_free(void *ptr)
 	}
 
 	bitmap_clear_range(g_alloc.bitmap, start, n);
-	track_remove_locked(t);
+	track_remove_locked(row);
 
 	spin_unlock_irqrestore(&g_alloc.lock, flags);
 	return ALLOC_OK;
 }
 
+/*
+ * allocator_get_stats — Получить статистику аллокатора.
+ *
+ * Считаем, сколько битов занято, сколько блоков свободно, переводим в байты.
+ * Процент фрагментации: сравниваем весь свободный объём с самым длинным
+ * непрерывным «дырявым» участком; если вся свободная память одним куском,
+ * фрагментация 0%.
+ */
 struct stats_info allocator_get_stats(void)
 {
 	unsigned long flags;
@@ -201,6 +259,12 @@ struct stats_info allocator_get_stats(void)
 	return s;
 }
 
+/*
+ * allocator_cleanup — Очистить аллокатор и освободить память.
+ *
+ * Таблицу выделений обнуляем под локом; bitmap и пул отдаём ядру через
+ * kfree/vfree. После выгрузки модуля к этим указателям обращаться нельзя.
+ */
 void allocator_cleanup(void)
 {
 	unsigned long flags;
@@ -215,6 +279,12 @@ void allocator_cleanup(void)
 	g_alloc.bitmap = NULL;
 }
 
+/*
+ * allocator_format_bitmap_info — строка для чтения параметра bitmap_info.
+ *
+ * Кратко печатаем число блоков, сколько бит занято, и начало «картинки»:
+ * символ для занятого блока и точка для свободного (как в примере задания).
+ */
 int allocator_format_bitmap_info(char *buf, size_t buflen)
 {
 	unsigned long flags;

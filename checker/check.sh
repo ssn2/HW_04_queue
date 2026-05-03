@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
-# Простой сценарий: insmod, alloc/stats/free через sysfs, rmmod.
-# Требуются root и собранный build/kernel_alloc.ko.
+#
+# Сценарий тестирования из задания (раздел «Тестирование»):
+# 1) несколько выделений разного размера;
+# 2) проверка статистики;
+# 3) освобождение в произвольном порядке (не как приходило);
+# 4) снова статистика;
+# плюс граничные случаи: слишком большой alloc, 0 байт, повторный free.
+#
+# Нужны root и собранный build/kernel_alloc.ko (make kbuild).
 
 set -euo pipefail
 
@@ -24,42 +31,77 @@ cleanup() {
 trap cleanup EXIT
 
 insmod "$KO"
-echo "stats (начало): $(cat "$SYS/stats")"
 
+# Очищаем кольцевой буфер, чтобы парсить только адреса этого прогона (удобно и надёжнее).
+if ! dmesg -C 2>/dev/null; then
+	echo "Предупреждение: dmesg -C недоступен, разбор адресов может захватить старые строки" >&2
+fi
+
+echo "=== 1) Статистика в начале (весь пул свободен) ==="
+cat "$SYS/stats"
+
+echo "=== 2) Несколько выделений разного размера (байты → блоки по 4 KiB) ==="
+# 4096 — 1 блок; 12288 — 3 блока; 8192 — 2 блока (разные длины для проверки учёта).
+echo 4096 >"$SYS/alloc"
+echo 12288 >"$SYS/alloc"
 echo 8192 >"$SYS/alloc"
-echo 16384 >"$SYS/alloc"
-echo "stats (после двух alloc): $(cat "$SYS/stats")"
-echo "bitmap_info (фрагмент): $(head -c 120 "$SYS/bitmap_info")..."
 
-# Берём последний выделенный адрес из dmesg (хрупко, но для smoke-теста)
-ADDR=$(dmesg | grep "${MOD}:" | grep "allocated" | tail -1 | sed -n 's/.* at \(0x[0-9a-fA-F]*\).*/\1/p')
-if [[ -z "$ADDR" ]]; then
-	echo "Не удалось распарсить адрес из dmesg" >&2
+echo "=== 3) Статистика после трёх alloc (должно совпасть с суммой блоков: 1+3+2 = 6 блоков = 24 KiB) ==="
+cat "$SYS/stats"
+
+echo "=== 4) Фрагмент bitmap_info ==="
+head -c 160 "$SYS/bitmap_info"
+echo
+
+# Собираем три последних адреса выделения в порядке появления в журнале.
+mapfile -t ADDRS < <(dmesg | grep "${MOD}:" | grep "allocated" | sed -n 's/.* at \(0x[0-9a-fA-F]*\).*/\1/p')
+if [[ ${#ADDRS[@]} -lt 3 ]]; then
+	echo "Ожидалось не меньше трёх строк «allocated» в dmesg, получено: ${#ADDRS[@]}" >&2
+	dmesg | tail -20 >&2
 	exit 1
 fi
 
-echo "free $ADDR"
-echo "$ADDR" >"$SYS/free"
-echo "stats (после free): $(cat "$SYS/stats")"
+A0="${ADDRS[0]}"
+A1="${ADDRS[1]}"
+A2="${ADDRS[2]}"
+echo "Адреса выделений (по порядку alloc): $A0 , $A1 , $A2"
 
-echo "alloc слишком много (ожидаем ошибку записи):"
+echo "=== 5) Освобождение не в порядке LIFO: сначала второй, потом первый, потом третий ==="
+echo "$A1" >"$SYS/free"
+echo "$A0" >"$SYS/free"
+echo "$A2" >"$SYS/free"
+
+echo "=== 6) Статистика после free (выделено 0 KiB, весь пул снова свободен) ==="
+cat "$SYS/stats"
+
+echo "=== 7) Повторный free по тому же адресу (ожидаем ошибку, запись не должна пройти) ==="
+set +e
+echo "$A0" >"$SYS/free"
+EC_DUP=$?
+set -e
+if [[ $EC_DUP -eq 0 ]]; then
+	echo "Ошибка: повторный free должен был завершиться с ошибкой" >&2
+	exit 1
+fi
+
+echo "=== 8) alloc больше пула (ожидаем ошибку записи в sysfs) ==="
 set +e
 echo $((11 * 1024 * 1024)) >"$SYS/alloc"
-EC=$?
+EC_BIG=$?
 set -e
-if [[ $EC -eq 0 ]]; then
-	echo "Ожидалась ошибка при alloc > пула" >&2
+if [[ $EC_BIG -eq 0 ]]; then
+	echo "Ожидалась ошибка при alloc > 10 MiB" >&2
 	exit 1
 fi
 
-echo "echo 0 в alloc (неверный размер):"
+echo "=== 9) alloc 0 байт (неверный размер по заданию) ==="
 set +e
 echo 0 >"$SYS/alloc"
-EC=$?
+EC_ZERO=$?
 set -e
-if [[ $EC -eq 0 ]]; then
+if [[ $EC_ZERO -eq 0 ]]; then
 	echo "Ожидалась ошибка для 0 байт" >&2
 	exit 1
 fi
 
-echo "OK: smoke-тест прошёл"
+echo "OK: сценарий из задания и граничные проверки прошли"
